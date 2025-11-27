@@ -1,11 +1,13 @@
 {
   "type": "module",
   "devDependencies": {
+    "@types/aws-lambda": "^8.10.158",
     "@types/node": "^24.10.0",
     "@types/node-fetch": "^2.6.13",
     "@types/pg": "^8.15.6"
   },
   "dependencies": {
+    "@aws-sdk/client-ssm": "^3.932.0",
     "eventsource": "^4.0.0",
     "node-fetch": "^3.3.2",
     "pg": "^8.16.3"

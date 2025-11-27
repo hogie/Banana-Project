@@ -1,1 +1,1 @@
-{"version":3,"file":"remote-banana.d.ts","sourceRoot":"","sources":["remote-banana.ts"],"names":[],"mappings":""}
+{"version":3,"file":"remote-banana.d.ts","sourceRoot":"","sources":["remote-banana.ts"],"names":[],"mappings":"AAYA,OAAO,KAAK,EACV,sBAAsB,EACtB,iCAAiC,EAClC,MAAM,YAAY,CAAC;AA2BpB,eAAO,MAAM,OAAO,GAClB,OAAO,sBAAsB,KAC5B,OAAO,CAAC,iCAAiC,CAQ3C,CAAC"}

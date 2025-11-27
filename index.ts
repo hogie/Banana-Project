@@ -11,7 +11,7 @@ import { createEaterStore } from "./db.js";
 // Don't forget to start the database: 
 // brew services start postgresql@16
 
-const BANANA_SERVER = "http://localhost:3000";
+const BANANA_SERVER = process.env.BANANA_SERVER ?? "http://localhost:3000";
 const CALLBACK_PORT = Number(process.env.EATER_PORT ?? 4000);
 const CALLBACK_PATH = "/banana-ready";
 const CALLBACK_URL = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;

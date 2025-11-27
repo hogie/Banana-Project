@@ -7,12 +7,22 @@ function resolveConnectionString(envVar) {
     }
     return value;
 }
+function shouldUseSsl(connectionString) {
+    if (process.env.FORCE_PG_SSL === "true") {
+        return true;
+    }
+    return connectionString.includes("rds.amazonaws.com");
+}
 function getPool(envVar) {
     const existing = pools.get(envVar);
     if (existing) {
         return existing;
     }
-    const pool = new Pool({ connectionString: resolveConnectionString(envVar) });
+    const connectionString = resolveConnectionString(envVar);
+    const pool = new Pool({
+        connectionString,
+        ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
+    });
     pools.set(envVar, pool);
     return pool;
 }
@@ -27,6 +37,7 @@ async function closePool(envVar) {
 export function createBananaStore(envVar = "BANANA_DATABASE_URL") {
     async function ensureTables() {
         const pool = getPool(envVar);
+        // Singleton banana_state tracks peeled/assigned status.
         await pool.query(`
       CREATE TABLE IF NOT EXISTS banana_state (
         singleton_id SMALLINT PRIMARY KEY,
@@ -48,6 +59,25 @@ export function createBananaStore(envVar = "BANANA_DATABASE_URL") {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
     `);
+        // Enforce status domain and add a cheap ordering index for wait selection.
+        await pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1
+          FROM pg_constraint
+          WHERE conname = 'subscribers_status_check_domain'
+        ) THEN
+          ALTER TABLE subscribers
+            ADD CONSTRAINT subscribers_status_check_domain
+            CHECK (status IN ('idle','waiting','assigned'));
+        END IF;
+      END
+      $$;
+    `);
+        await pool.query(`CREATE INDEX IF NOT EXISTS subscribers_status_created_idx
+         ON subscribers(status, created_at)`);
+        // Ensure we always have exactly one banana row.
         await pool.query(`INSERT INTO banana_state (singleton_id, banana_id, peeled)
        VALUES (1, NULL, false)
        ON CONFLICT (singleton_id) DO NOTHING;`);
@@ -78,6 +108,109 @@ export function createBananaStore(envVar = "BANANA_DATABASE_URL") {
                        peeled = EXCLUDED.peeled,
                        assigned_subscriber_id = EXCLUDED.assigned_subscriber_id,
                        updated_at = now();`, [state.bananaId, state.peeled, state.assignedSubscriberId]);
+        },
+        async withTransaction(fn) {
+            const client = await getPool(envVar).connect();
+            try {
+                await client.query("BEGIN");
+                const result = await fn(client);
+                await client.query("COMMIT");
+                return result;
+            }
+            catch (error) {
+                try {
+                    await client.query("ROLLBACK");
+                }
+                catch {
+                    /* ignore rollback error */
+                }
+                throw error;
+            }
+            finally {
+                client.release();
+            }
+        },
+        async lockBanana(client) {
+            // Lock the singleton banana row to serialize peel/assign/consume.
+            const { rows } = await client.query(`SELECT banana_id, peeled, assigned_subscriber_id
+         FROM banana_state
+         WHERE singleton_id = 1
+         FOR UPDATE`);
+            if (!rows[0]) {
+                throw new Error("Banana row missing");
+            }
+            return rows[0];
+        },
+        async setBananaStateTx(client, state) {
+            await client.query(`UPDATE banana_state
+           SET banana_id = $1,
+               peeled = $2,
+               assigned_subscriber_id = $3,
+               updated_at = now()
+         WHERE singleton_id = 1`, [state.bananaId, state.peeled, state.assignedSubscriberId]);
+        },
+        async selectNextWaitingSubscriber(client) {
+            // Oldest waiter, locked to avoid two workers assigning the same banana.
+            const { rows } = await client.query(`SELECT id, callback_url, status, failure_count
+         FROM subscribers
+         WHERE status = 'waiting'
+         ORDER BY created_at ASC
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`);
+            const row = rows[0];
+            if (!row) {
+                return null;
+            }
+            return {
+                id: row.id,
+                callbackUrl: row.callback_url,
+                status: row.status,
+                failureCount: row.failure_count,
+            };
+        },
+        async setSubscriberStatusTx(client, id, status) {
+            await client.query(`UPDATE subscribers SET status = $2, updated_at = now() WHERE id = $1`, [
+                id,
+                status,
+            ]);
+        },
+        async upsertSubscriberTx(subscriber, client) {
+            const { rows } = await client.query(`INSERT INTO subscribers (id, callback_url, status, failure_count, updated_at)
+         VALUES ($1, $2, $3, 0, now())
+         ON CONFLICT (id)
+         DO UPDATE SET callback_url = EXCLUDED.callback_url,
+                       status = EXCLUDED.status,
+                       updated_at = now()
+         RETURNING id, callback_url, status, failure_count`, [subscriber.id, subscriber.callbackUrl, subscriber.status]);
+            const row = rows[0];
+            if (!row) {
+                throw new Error("Failed to upsert subscriber record.");
+            }
+            return {
+                id: row.id,
+                callbackUrl: row.callback_url,
+                status: row.status,
+                failureCount: row.failure_count,
+            };
+        },
+        async getSubscriberForUpdate(id, client) {
+            const { rows } = await client.query(`SELECT id, callback_url, status, failure_count
+         FROM subscribers
+         WHERE id = $1
+         FOR UPDATE`, [id]);
+            const row = rows[0];
+            if (!row) {
+                return null;
+            }
+            return {
+                id: row.id,
+                callbackUrl: row.callback_url,
+                status: row.status,
+                failureCount: row.failure_count,
+            };
+        },
+        async resetSubscriberFailureTx(id, client) {
+            await client.query(`UPDATE subscribers SET failure_count = 0, updated_at = now() WHERE id = $1`, [id]);
         },
         async listSubscribers(status) {
             const pool = getPool(envVar);
@@ -155,6 +288,16 @@ export function createBananaStore(envVar = "BANANA_DATABASE_URL") {
             const pool = getPool(envVar);
             await pool.query(`UPDATE banana_state SET assigned_subscriber_id = $1, updated_at = now() WHERE singleton_id = 1`, [id]);
         },
+        async reserveBananaForSubscriber(id) {
+            const pool = getPool(envVar);
+            const result = await pool.query(`UPDATE banana_state
+           SET assigned_subscriber_id = $1, updated_at = now()
+         WHERE singleton_id = 1
+           AND peeled = true
+           AND (assigned_subscriber_id IS NULL OR assigned_subscriber_id = $1)
+         RETURNING assigned_subscriber_id`, [id]);
+            return (result.rowCount ?? 0) > 0;
+        },
         async close() {
             await closePool(envVar);
         },
@@ -163,6 +306,7 @@ export function createBananaStore(envVar = "BANANA_DATABASE_URL") {
 export function createEaterStore(envVar = "EATER_DATABASE_URL") {
     async function ensureTables() {
         const pool = getPool(envVar);
+        // Single-row table capturing the eater's local view of the world.
         await pool.query(`
       CREATE TABLE IF NOT EXISTS eater_state (
         singleton_id SMALLINT PRIMARY KEY,

@@ -1,171 +1,77 @@
-// remote-banana.ts
-// Acts as the banana stand: accepts webhook registrations, verifies them, and
-// notifies subscribers whenever the banana is peeled/unpeeled locally.
-import * as http from "http";
+// remote-banana.ts (Lambda version)
+// Acts as the banana stand (server).
+// Responsibilities:
+// - Hold the single banana state (peeled? assigned?).
+// - Let eaters subscribe (/subscribe) with a webhook.
+// - Let operators peel (/peel) and eaters report eaten (/consume).
+// - Notify exactly one waiting subscriber when a peeled banana is available.
+// Notes for new readers:
+// - Every cross-entity change happens inside a DB transaction with the banana row locked.
+// - /peel and /wait are idempotent to survive retries.
+// - Webhooks are sent only after a transaction commits.
 import * as crypto from "node:crypto";
+import type {
+  APIGatewayProxyEventV2,
+  APIGatewayProxyStructuredResultV2,
+} from "aws-lambda";
 import fetch from "node-fetch";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { createBananaStore, type SubscriberRecord } from "./db.js";
+import type { PoolClient } from "pg";
+
+const SIGNATURE_HEADER = "x-banana-signature";
+const EVENT_HEADER = "x-banana-event";
+const PARAM_DB_URL = process.env.PARAM_DB_URL ?? "/banana-platform/db/url";
+const PARAM_API_KEY = process.env.PARAM_API_KEY ?? "/banana-platform/api-key";
+const PARAM_SIGNING_SECRET =
+  process.env.PARAM_SIGNING_SECRET ?? "/banana-platform/signing-secret";
+
+const ssmClient = new SSMClient({});
+const bananaStore = createBananaStore();
 
 let peeled = false;
 let currentBananaId: string | null = null;
 let currentAssignedSubscriberId: string | null = null;
+let lastAssignedSubscriberForNotify: string | null = null;
 
+let API_KEY = process.env.BANANA_API_KEY;
+let SIGNING_SECRET = process.env.BANANA_SIGNING_SECRET ?? API_KEY;
 const MAX_FAILURES = 3;
-const API_KEY = process.env.BANANA_API_KEY ?? "banana-secret";
-const SIGNING_SECRET = process.env.BANANA_SIGNING_SECRET ?? API_KEY;
-const SIGNATURE_HEADER = "x-banana-signature";
-const EVENT_HEADER = "x-banana-event";
-const bananaStore = createBananaStore();
 
-// --- HTTP server ---
-// Banana stand accepts subscriptions and shares state via HTTP.
-// All endpoints are intentionally small so the flow is easy to follow.
-const server = http.createServer(async (req, res) => {
-  const { method } = req;
-  const path = new URL(req.url ?? "/", "http://localhost").pathname;
+let initPromise: Promise<void> | null = null;
 
-  if (method === "POST" && path === "/subscribe") {
-    if (!isAuthorized(req)) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Missing or invalid API key" }));
-      return;
-    }
-
-    const body = await readBody(req);
-    try {
-      const { callbackUrl, subscriberId } = JSON.parse(body ?? "{}");
-      if (!callbackUrl || !isHttpUrl(callbackUrl)) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "callbackUrl must be http/https" }));
-        return;
-      }
-
-      await verifyWebhook(callbackUrl);
-      const resolvedSubscriberId = await registerSubscriber(
-        subscriberId ?? crypto.randomUUID(),
-        callbackUrl
-      );
-      console.log(`🙋 Received banana request from ${callbackUrl} (id: ${resolvedSubscriberId})`);
-      res.writeHead(202, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, subscriberId: resolvedSubscriberId }));
-      void notifySubscribers("subscription", [resolvedSubscriberId]);
-      void assignBananaToNextSubscriber();
-    } catch (error) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: (error as Error).message }));
-    }
-    return;
-  }
-
-  if (method === "POST" && path === "/unsubscribe") {
-    if (!isAuthorized(req)) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Missing or invalid API key" }));
-      return;
-    }
-
-    const body = await readBody(req);
-    try {
-      const { subscriberId } = JSON.parse(body ?? "{}");
-      if (!subscriberId || typeof subscriberId !== "string") {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "subscriberId is required" }));
-        return;
-      }
-
-      const record = await bananaStore.getSubscriber(subscriberId);
-      if (!record) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Subscriber not found" }));
-        return;
-      }
-
-      await bananaStore.setSubscriberStatus(subscriberId, "idle");
-      await bananaStore.resetSubscriberFailure(subscriberId);
-
-      if (currentAssignedSubscriberId === subscriberId) {
-        currentAssignedSubscriberId = null;
-        await bananaStore.setAssignedSubscriber(null);
-        await persistBananaState();
-        void assignBananaToNextSubscriber();
-      }
-
-      res.writeHead(204).end();
-    } catch (error) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: (error as Error).message }));
-    }
-    return;
-  }
-
-  if (method === "POST" && path === "/consume") {
-    if (!isAuthorized(req)) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Missing or invalid API key" }));
-      return;
-    }
-
-    if (!peeled || !currentBananaId) {
-      res.writeHead(409, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "No peeled banana to consume" }));
-      return;
-    }
-
-    const body = await readBody(req);
-    let bananaId: unknown;
-    let subscriberId: unknown;
-    try {
-      ({ bananaId, subscriberId } = JSON.parse(body ?? "{}"));
-    } catch (error) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Invalid JSON body" }));
-      return;
-    }
-
-    if (!subscriberId || typeof subscriberId !== "string") {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "subscriberId is required" }));
-      return;
-    }
-
-    const subscriberRecord = await bananaStore.getSubscriber(subscriberId);
-    if (!subscriberRecord) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Subscriber not found" }));
-      return;
-    }
-
-    if (bananaId !== currentBananaId) {
-      res.writeHead(409, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Banana ID mismatch or already eaten" }));
-      return;
-    }
-
-    peeled = false;
-    currentBananaId = null;
-    currentAssignedSubscriberId = null;
-    console.log("🍽️ Banana reported eaten. Restocking with an unpeeled banana.");
-    await bananaStore.setSubscriberStatus(subscriberId, "idle");
-    await bananaStore.resetSubscriberFailure(subscriberId);
-    await bananaStore.setAssignedSubscriber(null);
-    await persistBananaState();
-    res.writeHead(204).end();
-    return;
-  }
-
-  if (method === "GET" && path === "/status") {
-    const activeSubscribers = await bananaStore.listSubscribers();
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ peeled, subscribers: activeSubscribers.length }));
-    return;
-  }
-
-  res.writeHead(404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ error: "Not found" }));
-});
-
-async function bootstrap() {
+export const handler = async (
+  event: APIGatewayProxyEventV2
+): Promise<APIGatewayProxyStructuredResultV2> => {
   try {
+    await ensureInitialized();
+    return await routeRequest(event);
+  } catch (error) {
+    console.error("Unhandled error:", error);
+    return jsonResponse(500, { error: "Internal Server Error" });
+  }
+};
+
+async function ensureInitialized() {
+  // Cold start hook: fetch secrets, initialize the store, and restore in-memory state.
+  // The restored state is only a cache; the DB remains the source of truth.
+  if (initPromise) {
+    await initPromise;
+    return;
+  }
+
+  initPromise = (async () => {
+    if (!process.env.BANANA_DATABASE_URL || !API_KEY || !SIGNING_SECRET) {
+      const [dbUrl, apiKey, signingSecret] = await Promise.all([
+        fetchParameter(PARAM_DB_URL),
+        fetchParameter(PARAM_API_KEY),
+        fetchParameter(PARAM_SIGNING_SECRET),
+      ]);
+      process.env.BANANA_DATABASE_URL = dbUrl;
+      API_KEY = apiKey;
+      SIGNING_SECRET = signingSecret;
+    }
+
     await bananaStore.init();
     const persisted = await bananaStore.load();
     peeled = persisted.peeled;
@@ -174,48 +80,251 @@ async function bootstrap() {
 
     if (currentAssignedSubscriberId) {
       const assignedRecord = await bananaStore.getSubscriber(currentAssignedSubscriberId);
-      if (!assignedRecord || assignedRecord.status !== "assigned") {
+      if (!assignedRecord) {
         currentAssignedSubscriberId = null;
         await bananaStore.setAssignedSubscriber(null);
+      } else if (assignedRecord.status !== "assigned") {
+        await bananaStore.setSubscriberStatus(assignedRecord.id, "assigned");
       }
     }
 
     if (peeled && currentBananaId) {
       console.log(`🔄 Restored peeled banana (id: ${currentBananaId}) from database.`);
+      if (currentAssignedSubscriberId) {
+        console.log(
+          "Re-notifying assigned subscriber %s about peeled banana %s after restore.",
+          currentAssignedSubscriberId,
+          currentBananaId
+        );
+        await bananaStore.setSubscriberStatus(currentAssignedSubscriberId, "assigned");
+        await notifySubscribers("peeled", [currentAssignedSubscriberId]);
+      }
       await assignBananaToNextSubscriber();
     }
+  })();
 
-    server.listen(3000, () => {
-      console.log("🍌 Banana service running on http://localhost:3000");
-      console.log("POST your webhook URL to /subscribe with x-api-key header");
-      console.log("Press 'p' to peel, any other key to unpeel.");
-    });
-  } catch (error) {
-    console.error("Failed to start banana stand:", error);
-    process.exit(1);
+  await initPromise;
+}
+
+async function routeRequest(event: APIGatewayProxyEventV2) {
+  const method = event.requestContext.http.method.toUpperCase();
+  const rawPath = normalizePath(event.rawPath ?? event.requestContext.http.path ?? "/");
+
+  const requiresAuth = ["/subscribe", "/consume", "/unsubscribe", "/peel", "/unpeel"];
+  if (requiresAuth.includes(rawPath) && !isAuthorized(event.headers)) {
+    return jsonResponse(401, { error: "Missing or invalid API key" });
+  }
+
+  switch (`${method} ${rawPath}`) {
+    case "POST /subscribe":
+      return handleSubscribe(event);
+    case "POST /unsubscribe":
+      return handleUnsubscribe(event);
+    case "POST /consume":
+      return handleConsume(event);
+    case "GET /status":
+      return handleStatus();
+    case "POST /peel":
+      return handleManualPeelRequest();
+    case "POST /unpeel":
+      return handleManualUnpeelRequest();
+    default:
+      return jsonResponse(404, { error: "Not found" });
   }
 }
 
-void bootstrap();
+async function handleSubscribe(event: APIGatewayProxyEventV2) {
+  const payload = getJsonBody(event);
+  const { callbackUrl, subscriberId } = payload as {
+    callbackUrl?: string;
+    subscriberId?: string;
+  };
 
-// --- Keyboard input --- drives banana state locally.
-// "p" marks the banana peeled; anything else (besides Ctrl+C) unpeels it.
-process.stdin.setRawMode(true);
-process.stdin.resume();
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (key: string) => {
-  if (key.toLowerCase() === "p") {
-    void handleManualPeel();
-  } else if (key === "\x03") {
-    console.log("\n👋 Shutting down banana service.");
-    void shutdown();
-  } else {
-    void handleManualUnpeel();
+  if (!callbackUrl || !isHttpUrl(callbackUrl)) {
+    return jsonResponse(400, { error: "callbackUrl must be http/https" });
   }
-});
 
-// Fan out current banana state to every subscriber.
-// The payload includes basic metadata we could expand later (reason/timestamp).
+  try {
+    // 1) Verify webhook.
+    // 2) Upsert subscriber as waiting.
+    // 3) In the same transaction, try to assign a peeled banana (if one exists).
+    // 4) After commit, notify if assigned.
+    console.log(
+      "Subscribe request received: callbackUrl=%s subscriberId=%s",
+      callbackUrl,
+      subscriberId ?? "<new>"
+    );
+    await verifyWebhook(callbackUrl);
+    const resolvedSubscriberId = subscriberId ?? crypto.randomUUID();
+
+    let assignedSubscriberId: string | null = null;
+    let assignedBananaId: string | null = null;
+
+    await bananaStore.withTransaction(async (client) => {
+      const record = await bananaStore.upsertSubscriberTx(
+        { id: resolvedSubscriberId, callbackUrl, status: "waiting" },
+        client
+      );
+      await bananaStore.resetSubscriberFailureTx(record.id, client);
+      const bananaRow = await bananaStore.lockBanana(client);
+      peeled = bananaRow.peeled;
+      currentBananaId = bananaRow.banana_id;
+      currentAssignedSubscriberId = bananaRow.assigned_subscriber_id;
+
+      const assigned = await assignBananaToNextSubscriberTx(client, bananaRow);
+      if (assigned) {
+        assignedSubscriberId = assigned.id;
+        assignedBananaId = currentBananaId;
+      }
+    });
+
+    if (assignedSubscriberId && assignedBananaId) {
+      await notifySubscribers("peeled", [assignedSubscriberId]);
+    }
+
+    console.log(
+      "Subscribe handled: subscriberId=%s peeled=%s bananaId=%s assignedTo=%s",
+      resolvedSubscriberId,
+      peeled,
+      currentBananaId,
+      currentAssignedSubscriberId
+    );
+    return jsonResponse(202, { ok: true, subscriberId: resolvedSubscriberId });
+  } catch (error) {
+    console.error("Subscribe failed:", error);
+    return jsonResponse(400, { error: (error as Error).message });
+  }
+}
+
+async function handleUnsubscribe(event: APIGatewayProxyEventV2) {
+  const payload = getJsonBody(event);
+  const { subscriberId } = payload as { subscriberId?: string };
+
+  if (!subscriberId) {
+    return jsonResponse(400, { error: "subscriberId is required" });
+  }
+
+  const record = await bananaStore.getSubscriber(subscriberId);
+  if (!record) {
+    return jsonResponse(404, { error: "Subscriber not found" });
+  }
+
+  await bananaStore.setSubscriberStatus(subscriberId, "idle");
+  await bananaStore.resetSubscriberFailure(subscriberId);
+
+  if (currentAssignedSubscriberId === subscriberId) {
+    currentAssignedSubscriberId = null;
+    await bananaStore.setAssignedSubscriber(null);
+    await persistBananaState();
+    await assignBananaToNextSubscriber();
+  }
+
+  return jsonResponse(204);
+}
+
+async function handleConsume(event: APIGatewayProxyEventV2) {
+  // Eater confirms it ate the assigned banana. We validate bananaId + subscriberId
+  // while holding a lock on the banana row, then reset to unpeeled/idle.
+  const payload = getJsonBody(event);
+  const { bananaId, subscriberId } = payload as {
+    bananaId?: string;
+    subscriberId?: string;
+  };
+
+  if (!subscriberId || !bananaId) {
+    return jsonResponse(400, { error: "bananaId and subscriberId are required" });
+  }
+
+  let valid = false;
+
+  try {
+    await bananaStore.withTransaction(async (client) => {
+      const bananaRow = await bananaStore.lockBanana(client);
+      peeled = bananaRow.peeled;
+      currentBananaId = bananaRow.banana_id;
+      currentAssignedSubscriberId = bananaRow.assigned_subscriber_id;
+
+      console.log(
+        "Consume request: incoming bananaId=%s subscriberId=%s current bananaId=%s assignedTo=%s peeled=%s",
+        bananaId,
+        subscriberId,
+        currentBananaId,
+        currentAssignedSubscriberId,
+        peeled
+      );
+
+      if (!peeled || !currentBananaId || bananaId !== currentBananaId) {
+        throw new Error("409");
+      }
+
+      const subscriberRecord = await bananaStore.getSubscriberForUpdate(subscriberId, client);
+      if (!subscriberRecord) {
+        throw new Error("404");
+      }
+      if (currentAssignedSubscriberId !== subscriberId) {
+        throw new Error("409");
+      }
+
+      peeled = false;
+      currentBananaId = null;
+      currentAssignedSubscriberId = null;
+      await bananaStore.setBananaStateTx(client, {
+        bananaId: null,
+        peeled,
+        assignedSubscriberId: null,
+      });
+      await bananaStore.setSubscriberStatusTx(client, subscriberId, "idle");
+      await bananaStore.resetSubscriberFailureTx(subscriberId, client);
+      valid = true;
+    });
+  } catch (error) {
+    const code = (error as Error).message;
+    if (code === "404") {
+      return jsonResponse(404, { error: "Subscriber not found" });
+    }
+    if (code === "409") {
+      return jsonResponse(409, { error: "Banana ID mismatch or already eaten" });
+    }
+    throw error;
+  }
+
+  if (!valid) {
+    return jsonResponse(409, { error: "Invalid consume request" });
+  }
+
+  console.log("🍽️ Banana reported eaten. Restocking with an unpeeled banana.");
+  return jsonResponse(204);
+}
+
+async function handleStatus() {
+  // Lightweight health/status endpoint for debugging.
+  const state = await bananaStore.load();
+  peeled = state.peeled;
+  currentBananaId = state.bananaId;
+  currentAssignedSubscriberId = state.assignedSubscriberId;
+
+  const activeSubscribers = await bananaStore.listSubscribers();
+
+  return jsonResponse(200, {
+    peeled: peeled,
+    bananaId: currentBananaId,
+    assignedSubscriberId: currentAssignedSubscriberId,
+    subscribers: activeSubscribers.length,
+    standState: deriveStandState(state),
+  });
+}
+
+async function handleManualPeelRequest() {
+  // Operator-facing peel; idempotent if already peeled.
+  await handleManualPeel();
+  return jsonResponse(202, { ok: true, bananaId: currentBananaId });
+}
+
+async function handleManualUnpeelRequest() {
+  await handleManualUnpeel();
+  return jsonResponse(202, { ok: true });
+}
+
 async function notifySubscribers(reason: string, targetSubscriberIds: string[]) {
   if (!targetSubscriberIds?.length) {
     return;
@@ -246,47 +355,73 @@ async function notifySubscribers(reason: string, targetSubscriberIds: string[]) 
     targets.map((subscriber) => sendWebhook(subscriber, payload, reason))
   );
 
+  const successes = results.filter((result) => result.status === "fulfilled").length;
+  console.log(
+    "notifySubscribers: reason=%s bananaId=%s peeled=%s targets=%d successes=%d failures=%d",
+    reason,
+    currentBananaId,
+    peeled,
+    targets.length,
+    successes,
+    results.length - successes
+  );
+
   const failures = results.filter((result) => result.status === "rejected");
   if (failures.length) {
     console.warn(`⚠️ Failed to reach ${failures.length} subscriber(s).`);
   }
 }
 
-// POST the payload to the subscriber and track transient failures.
-// A successful response resets its failure counter; otherwise we increment it.
 async function sendWebhook(subscriber: SubscriberRecord, payload: string, reason: string) {
-  try {
-    const response = await fetch(subscriber.callbackUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        [SIGNATURE_HEADER]: signPayload(payload),
-        [EVENT_HEADER]: reason,
-      },
-      body: payload,
-    });
+  const maxAttempts = 3;
+  let attempt = 0;
+  while (attempt < maxAttempts) {
+    attempt += 1;
+    try {
+      console.log(
+        "Sending webhook attempt %d/%d to %s",
+        attempt,
+        maxAttempts,
+        subscriber.callbackUrl
+      );
+      const response = await fetch(subscriber.callbackUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          [SIGNATURE_HEADER]: signPayload(payload),
+          [EVENT_HEADER]: reason,
+        },
+        body: payload,
+      });
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
 
-    await bananaStore.resetSubscriberFailure(subscriber.id);
-  } catch (error) {
-    await bananaStore.incrementSubscriberFailure(subscriber.id);
-    const updatedRecord = await bananaStore.getSubscriber(subscriber.id);
-    const failureCount = updatedRecord?.failureCount ?? 0;
-    console.error(`🚫 Webhook to ${subscriber.callbackUrl} failed:`, error);
-    if (currentAssignedSubscriberId === subscriber.id) {
-      currentAssignedSubscriberId = null;
-      await bananaStore.setAssignedSubscriber(null);
+      console.log(
+        "Webhook success: subscriberId=%s status=%d reason=%s bananaId=%s attempt=%d",
+        subscriber.id,
+        response.status,
+        reason,
+        currentBananaId,
+        attempt
+      );
+      await bananaStore.resetSubscriberFailure(subscriber.id);
+      return;
+    } catch (error) {
+      if (attempt >= maxAttempts) {
+        await handleWebhookFailure(subscriber, error as Error);
+        throw error;
+      }
+      console.warn(
+        "Webhook attempt %d for %s failed (%s). Retrying...",
+        attempt,
+        subscriber.callbackUrl,
+        (error as Error).message
+      );
+      const delay = Math.pow(2, attempt) * 200;
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
-    await bananaStore.setSubscriberStatus(subscriber.id, "idle");
-    await assignBananaToNextSubscriber();
-    if (failureCount >= MAX_FAILURES) {
-      console.warn(`Removing subscriber ${subscriber.callbackUrl} after repeated failures.`);
-      await bananaStore.removeSubscriber(subscriber.id);
-    }
-    throw error;
   }
 }
 
@@ -301,32 +436,143 @@ async function registerSubscriber(id: string, callbackUrl: string) {
 }
 
 async function assignBananaToNextSubscriber() {
-  if (!peeled || !currentBananaId || currentAssignedSubscriberId) {
-    return;
+  // Public helper that wraps the transactional assignment and handles webhook afterwards.
+  await bananaStore.withTransaction(async (client) => {
+    const bananaRow = await bananaStore.lockBanana(client);
+    peeled = bananaRow.peeled;
+    currentBananaId = bananaRow.banana_id;
+    currentAssignedSubscriberId = bananaRow.assigned_subscriber_id;
+
+    const assigned = await assignBananaToNextSubscriberTx(client, bananaRow);
+    if (assigned) {
+      lastAssignedSubscriberForNotify = assigned.id;
+    }
+  });
+
+  if (lastAssignedSubscriberForNotify && currentBananaId) {
+    const target = lastAssignedSubscriberForNotify;
+    lastAssignedSubscriberForNotify = null;
+    await notifySubscribers("peeled", [target]);
   }
-  const waitingList = await bananaStore.listSubscribers("waiting");
-  const next = waitingList[0];
-  if (!next) {
-    return;
+}
+
+async function assignBananaToNextSubscriberTx(
+  client: PoolClient,
+  bananaRow: { banana_id: string | null; peeled: boolean; assigned_subscriber_id: string | null }
+) {
+  // This is the only place assignment is allowed. Must be called inside a tx with banana locked.
+  if (!bananaRow.peeled || !bananaRow.banana_id) {
+    return null;
+  }
+  if (bananaRow.assigned_subscriber_id) {
+    return null;
   }
 
+  const next = await bananaStore.selectNextWaitingSubscriber(client);
+  if (!next) {
+    return null;
+  }
+
+  await bananaStore.setBananaStateTx(client, {
+    bananaId: bananaRow.banana_id,
+    peeled: true,
+    assignedSubscriberId: next.id,
+  });
+  await bananaStore.setSubscriberStatusTx(client, next.id, "assigned");
   currentAssignedSubscriberId = next.id;
-  await bananaStore.setSubscriberStatus(next.id, "assigned");
-  await bananaStore.setAssignedSubscriber(next.id);
-  await persistBananaState();
-  await notifySubscribers("peeled", [next.id]);
+  console.log("Assigned banana %s to subscriber %s", bananaRow.banana_id, next.id);
+  return next;
+}
+
+async function notifyIfAlreadyAssigned(subscriberId: string) {
+  // If a caller thinks they should already have the banana, revalidate under lock and
+  // optionally re-notify them.
+  let shouldNotify = false;
+  await bananaStore.withTransaction(async (client) => {
+    const persisted = await bananaStore.lockBanana(client);
+    peeled = persisted.peeled;
+    currentBananaId = persisted.banana_id;
+    currentAssignedSubscriberId = persisted.assigned_subscriber_id;
+
+    if (peeled && currentBananaId && !currentAssignedSubscriberId) {
+      const subscriberRecord = await bananaStore.getSubscriberForUpdate(subscriberId, client);
+      if (!subscriberRecord || subscriberRecord.status !== "waiting") {
+        return;
+      }
+      const waiting = await bananaStore.selectNextWaitingSubscriber(client);
+      if (!waiting || waiting.id !== subscriberId) {
+        return;
+      }
+      await bananaStore.setBananaStateTx(client, {
+        bananaId: currentBananaId,
+        peeled,
+        assignedSubscriberId: subscriberId,
+      });
+      await bananaStore.setSubscriberStatusTx(client, subscriberId, "assigned");
+      currentAssignedSubscriberId = subscriberId;
+      shouldNotify = true;
+      return;
+    }
+
+    if (peeled && currentBananaId && currentAssignedSubscriberId === subscriberId) {
+      await bananaStore.setSubscriberStatusTx(client, subscriberId, "assigned");
+      shouldNotify = true;
+    }
+  });
+
+  if (shouldNotify && currentBananaId) {
+    await notifySubscribers("peeled", [subscriberId]);
+    return true;
+  }
+  return false;
 }
 
 async function handleManualPeel() {
-  if (peeled) {
-    console.log("⚠️ Banana already peeled. Waiting for someone to eat it.");
+  let assignedSubscriber: string | null = null;
+  let alreadyPeeledId: string | null = null;
+
+  await bananaStore.withTransaction(async (client) => {
+    const bananaRow = await bananaStore.lockBanana(client);
+    if (bananaRow.peeled && bananaRow.banana_id) {
+      // Idempotent peel: return the existing peeled banana without re-notifying.
+      alreadyPeeledId = bananaRow.banana_id;
+      peeled = true;
+      currentBananaId = bananaRow.banana_id;
+      currentAssignedSubscriberId = bananaRow.assigned_subscriber_id;
+      console.log(
+        "⚠️ Banana already peeled. Waiting for someone to eat it. bananaId=%s assignedTo=%s",
+        currentBananaId,
+        currentAssignedSubscriberId
+      );
+      return;
+    }
+
+    peeled = true;
+    currentBananaId = crypto.randomUUID();
+    await bananaStore.setBananaStateTx(client, {
+      bananaId: currentBananaId,
+      peeled,
+      assignedSubscriberId: null,
+    });
+    const assigned = await assignBananaToNextSubscriberTx(client, {
+      banana_id: currentBananaId,
+      peeled,
+      assigned_subscriber_id: null,
+    });
+    if (assigned) {
+      assignedSubscriber = assigned.id;
+      currentAssignedSubscriberId = assigned.id;
+    }
+  });
+
+  if (alreadyPeeledId) {
     return;
   }
-  peeled = true;
-  currentBananaId = crypto.randomUUID();
+
   console.log(`✅ Banana peeled! (id: ${currentBananaId})`);
-  await persistBananaState();
-  await assignBananaToNextSubscriber();
+  if (assignedSubscriber) {
+    await notifySubscribers("peeled", [assignedSubscriber]);
+  }
 }
 
 async function handleManualUnpeel() {
@@ -334,15 +580,20 @@ async function handleManualUnpeel() {
     console.log("ℹ️ Banana already unpeeled.");
     return;
   }
-  peeled = false;
-  currentBananaId = null;
+  await bananaStore.withTransaction(async (client) => {
+    peeled = false;
+    currentBananaId = null;
+    if (currentAssignedSubscriberId) {
+      await bananaStore.setSubscriberStatusTx(client, currentAssignedSubscriberId, "waiting");
+      currentAssignedSubscriberId = null;
+    }
+    await bananaStore.setBananaStateTx(client, {
+      bananaId: null,
+      peeled: false,
+      assignedSubscriberId: null,
+    });
+  });
   console.log("❌ Banana returned to unpeeled state.");
-  if (currentAssignedSubscriberId) {
-    await bananaStore.setSubscriberStatus(currentAssignedSubscriberId, "waiting");
-    currentAssignedSubscriberId = null;
-    await bananaStore.setAssignedSubscriber(null);
-  }
-  await persistBananaState();
 }
 
 async function persistBananaState() {
@@ -357,14 +608,105 @@ async function persistBananaState() {
   }
 }
 
-async function shutdown(code = 0) {
-  try {
-    await bananaStore.close();
-  } catch (error) {
-    console.error("Failed to close database connection:", error);
-  } finally {
-    process.exit(code);
+async function handleWebhookFailure(subscriber: SubscriberRecord, error: Error) {
+  const message = error.message ?? "";
+  await bananaStore.incrementSubscriberFailure(subscriber.id);
+  const updatedRecord = await bananaStore.getSubscriber(subscriber.id);
+  const failureCount = updatedRecord?.failureCount ?? 0;
+  console.error(`🚫 Webhook to ${subscriber.callbackUrl} failed:`, error);
+  const wasAssigned = currentAssignedSubscriberId === subscriber.id;
+  const isServerError = message.includes("HTTP 500");
+  if (wasAssigned && !isServerError) {
+    currentAssignedSubscriberId = null;
+    await bananaStore.setAssignedSubscriber(null);
   }
+  if (!isServerError) {
+    await bananaStore.setSubscriberStatus(subscriber.id, "idle");
+    await assignBananaToNextSubscriber();
+  }
+  if (failureCount >= MAX_FAILURES) {
+    console.warn(`Removing subscriber ${subscriber.callbackUrl} after repeated failures.`);
+    await bananaStore.removeSubscriber(subscriber.id);
+  }
+}
+
+function isAuthorized(headers: Record<string, string | undefined> = {}) {
+  const candidate =
+    headers["x-api-key"] ??
+    headers["X-Api-Key"] ??
+    headers["X-API-Key"] ??
+    headers["x-apikey"];
+  return candidate && API_KEY && timingSafeEqual(Buffer.from(candidate), Buffer.from(API_KEY));
+}
+
+function signPayload(payload: string) {
+  if (!SIGNING_SECRET) {
+    throw new Error("Signing secret not configured");
+  }
+  return crypto.createHmac("sha256", SIGNING_SECRET).update(payload).digest("hex");
+}
+
+async function verifyWebhook(callbackUrl: string) {
+  const payload = JSON.stringify({
+    id: crypto.randomUUID(),
+    reason: "challenge",
+    challenge: crypto.randomUUID(),
+    timestamp: new Date().toISOString(),
+  });
+
+  const response = await fetch(callbackUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      [SIGNATURE_HEADER]: signPayload(payload),
+      [EVENT_HEADER]: "challenge",
+    },
+    body: payload,
+  });
+
+  if (!response.ok) {
+    throw new Error(`Callback verification failed: HTTP ${response.status}`);
+  }
+}
+
+function getJsonBody(event: APIGatewayProxyEventV2) {
+  if (!event.body) {
+    return {};
+  }
+  const decoded = event.isBase64Encoded ? Buffer.from(event.body, "base64").toString() : event.body;
+  return decoded ? JSON.parse(decoded) : {};
+}
+
+function jsonResponse(
+  statusCode: number,
+  body?: Record<string, unknown>
+): APIGatewayProxyStructuredResultV2 {
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  };
+}
+
+function normalizePath(path: string) {
+  if (!path.startsWith("/")) return `/${path}`;
+  return path.replace(/\/{2,}/g, "/");
+}
+
+async function fetchParameter(name: string) {
+  const command = new GetParameterCommand({ Name: name, WithDecryption: true });
+  const { Parameter } = await ssmClient.send(command);
+  if (!Parameter?.Value) {
+    throw new Error(`Parameter ${name} not found`);
+  }
+  return Parameter.Value;
+}
+
+function timingSafeEqual(a: Buffer, b: Buffer) {
+  if (a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(a, b);
 }
 
 function isHttpUrl(value: string) {
@@ -376,53 +718,19 @@ function isHttpUrl(value: string) {
   }
 }
 
-function isAuthorized(req: http.IncomingMessage) {
-  const providedKey = req.headers["x-api-key"];
-  if (typeof providedKey !== "string" || providedKey.length !== API_KEY.length) {
-    return false;
+function deriveStandState(state: {
+  peeled: boolean;
+  bananaId: string | null;
+  assignedSubscriberId: string | null;
+}) {
+  if (!state.peeled && !state.bananaId) {
+    return "idle";
   }
-  return crypto.timingSafeEqual(
-    Buffer.from(providedKey),
-    Buffer.from(API_KEY ?? "")
-  );
-}
-
-// Fire a signed challenge payload at the callback URL to make sure the
-// endpoint is up before we add it to the subscriber list.
-async function verifyWebhook(callbackUrl: string) {
-  const challengePayload = JSON.stringify({
-    id: crypto.randomUUID(),
-    reason: "challenge",
-    challenge: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-  });
-
-  const response = await fetch(callbackUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      [SIGNATURE_HEADER]: signPayload(challengePayload),
-      [EVENT_HEADER]: "challenge",
-    },
-    body: challengePayload,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Callback verification failed: HTTP ${response.status}`);
+  if (state.peeled && state.bananaId && !state.assignedSubscriberId) {
+    return "peeledUnassigned";
   }
-}
-
-function signPayload(payload: string) {
-  return crypto.createHmac("sha256", SIGNING_SECRET).update(payload).digest("hex");
-}
-
-// Utility: slurp the entire request body into a string.
-function readBody(req: http.IncomingMessage) {
-  return new Promise<string>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req
-      .on("data", (chunk) => chunks.push(Buffer.from(chunk)))
-      .on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
-      .on("error", reject);
-  });
+  if (state.peeled && state.bananaId && state.assignedSubscriberId) {
+    return "peeledAssigned";
+  }
+  return "waitingForPeel";
 }
