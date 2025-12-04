@@ -1,7 +1,7 @@
 import { Stack, StackProps, CfnOutput, Duration } from "aws-cdk-lib";
 import { Construct } from "constructs";
-import { HttpApi, HttpMethod } from "@aws-cdk/aws-apigatewayv2-alpha";
-import { HttpLambdaIntegration } from "@aws-cdk/aws-apigatewayv2-integrations-alpha";
+import { HttpApi, HttpMethod } from "aws-cdk-lib/aws-apigatewayv2";
+import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import { NodejsFunction } from "aws-cdk-lib/aws-lambda-nodejs";
 import { Runtime } from "aws-cdk-lib/aws-lambda";
 import * as ssm from "aws-cdk-lib/aws-ssm";
@@ -14,7 +14,10 @@ export class InfraStack extends Stack {
     const bananaHandler = new NodejsFunction(this, "BananaStandLambda", {
       entry: join(__dirname, "../../remote-banana.ts"),
       handler: "handler",
-      runtime: Runtime.NODEJS_18_X,
+      runtime: Runtime.NODEJS_20_X,
+      bundling: {
+        target: "node20",
+      },
       timeout: Duration.seconds(30),
       environment: {
         PARAM_DB_URL: "/banana-platform/db/url",
@@ -84,7 +87,10 @@ export class InfraStack extends Stack {
     const eaterHandler = new NodejsFunction(this, "BananaEaterLambda", {
       entry: join(__dirname, "../../remote-banana-eater-lambda.ts"),
       handler: "handler",
-      runtime: Runtime.NODEJS_18_X,
+      runtime: Runtime.NODEJS_20_X,
+      bundling: {
+        target: "node20",
+      },
       timeout: Duration.seconds(30),
       environment: {
         PARAM_DB_URL: "/banana-platform/db/url",
